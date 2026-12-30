@@ -1,0 +1,288 @@
+{
+  "format": "velxio-project",
+  "version": 1,
+  "exportedAt": "2026-11-16T16:56:07.868810+00:00",
+  "name": "SagapSat Pass Console",
+  "boards": [
+    {
+      "id": "dfrobot-firebeetle2-esp32e",
+      "boardKind": "dfrobot-firebeetle2-esp32e",
+      "x": 290,
+      "y": 230,
+      "activeFileGroupId": "group-dfrobot-firebeetle2-esp32e",
+      "languageMode": "arduino",
+      "serialBaudRate": 0,
+      "libraries": [
+        "Adafruit SSD1306",
+        "Adafruit GFX Library",
+        "Adafruit BusIO"
+      ]
+    }
+  ],
+  "fileGroups": {
+    "group-dfrobot-firebeetle2-esp32e": [
+      {
+        "name": "sketch.ino",
+        "content": "// SagapSat Pass Console | Team Magalona\n// WNI Meteor ground-station telemetry and an offline replay of a real pass.\n// OLED wiring adapted from Velxio's DFRobot heart-rate example.\n// Codex assisted with firmware and circuit preparation.\n#include <Wire.h>\n#include <Adafruit_GFX.h>\n#include <Adafruit_SSD1306.h>\n\nconstexpr int SDA_PIN = 21, SCL_PIN = 22;\nconstexpr int STEP_PIN = 18, MODE_PIN = 19;\nconstexpr uint32_t REPLAY_INTERVAL = 2900;\nconstexpr uint32_t SERIAL_TIMEOUT = 15000;\nconstexpr uint32_t STATION_TIMEOUT = 360000, RF_TIMEOUT = 90000;\nconstexpr long NO_SNR = -999999;\n\nenum class View { Replay, Archive, Dropout, Live };\nenum class Lock { Searching, Locked, Reacquiring, Unknown };\n\nstruct Sample {\n  uint8_t seconds;\n  float snr;\n  Lock lock;\n};\n\n// SatDump native receiver log, Meteor-M2-3, 2026-11-04.\n// These readings are ten seconds apart in the source log.\nconstexpr Sample replay[] = {\n  {0, 0.0f, Lock::Searching},\n  {10, 1.462176f, Lock::Searching},\n  {20, 3.459560f, Lock::Locked},\n  {30, 3.502461f, Lock::Locked},\n  {40, 0.0f, Lock::Reacquiring},\n  {50, 0.0f, Lock::Reacquiring},\n  {60, 0.544062f, Lock::Reacquiring},\n};\nconstexpr size_t SAMPLE_COUNT = sizeof(replay) / sizeof(replay[0]);\nconstexpr int ARCHIVE_FRAMES = 135;\n\nstruct Button {\n  int pin;\n  bool reading = HIGH;\n  bool stable = HIGH;\n  uint32_t changedAt = 0;\n\n  bool pressed(uint32_t now) {\n    bool current = digitalRead(pin);\n    if (current != reading) {\n      reading = current;\n      changedAt = now;\n    }\n    if (reading == stable || now - changedAt < 25) return false;\n    stable = reading;\n    return stable == LOW;\n  }\n};\n\nstruct Telemetry {\n  bool received = false;\n  uint32_t arrival = 0;\n  bool active = false;\n  long snr = NO_SNR;\n  int locked = -1;\n  bool growing = false;\n  unsigned long frames = 0, rfAge = 0, stationAge = 0;\n};\n\nAdafruit_SSD1306 oled(128, 64, &Wire, -1);\nButton stepButton{STEP_PIN}, modeButton{MODE_PIN};\nTelemetry telemetry;\nView view = View::Replay;\nsize_t sampleIndex = 0;\nbool autoReplay = true, dropout = false, displayReady = false;\nuint32_t lastStep = 0, lastDraw = 0;\nchar input[104];\nsize_t inputLength = 0;\nbool oversizedLine = false;\n\nconst char *lockLabel(Lock lock) {\n  switch (lock) {\n    case Lock::Searching: return \"SEARCHING\";\n    case Lock::Locked: return \"FRAME LOCK\";\n    case Lock::Reacquiring: return \"REACQUIRING\";\n    case Lock::Unknown: return \"RF UNAVAILABLE\";\n  }\n  return \"RF UNAVAILABLE\";\n}\n\nvoid textAt(int x, int y, const char *text, uint8_t size = 1) {\n  oled.setTextSize(size);\n  oled.setCursor(x, y);\n  oled.print(text);\n}\n\nvoid frame(const char *tag) {\n  oled.clearDisplay();\n  oled.setTextColor(SSD1306_WHITE);\n  textAt(0, 1, \"SAGAPSAT\");\n  oled.fillRect(83, 0, 45, 10, SSD1306_WHITE);\n  oled.setTextColor(SSD1306_BLACK);\n  textAt(86, 1, tag);\n  oled.setTextColor(SSD1306_WHITE);\n  oled.drawFastHLine(0, 12, 128, SSD1306_WHITE);\n  oled.drawFastHLine(0, 52, 128, SSD1306_WHITE);\n}\n\nint chartY(float snr) {\n  return 47 - int(constrain(snr, 0.0f, 5.0f) * 3.6f);\n}\n\nvoid drawReplay() {\n  const Sample &sample = replay[sampleIndex];\n  char line[24];\n  frame(\"REPLAY\");\n  textAt(0, 16, lockLabel(sample.lock));\n  snprintf(line, sizeof line, \"%.2f\", static_cast<double>(sample.snr));\n  textAt(0, 29, line, 2);\n  textAt(50, 38, \"dB\");\n  oled.drawFastHLine(72, 47, 56, SSD1306_WHITE);\n  for (size_t i = 0; i <= sampleIndex; ++i) {\n    int x = 74 + 8 * i;\n    int y = chartY(replay[i].snr);\n    if (i > 0) oled.drawLine(x - 8, chartY(replay[i - 1].snr), x, y, SSD1306_WHITE);\n    oled.drawPixel(x, y, SSD1306_WHITE);\n  }\n  snprintf(line, sizeof line, \"+%02us %u/7 %s\", unsigned(sample.seconds),\n           unsigned(sampleIndex + 1), autoReplay ? \"AUTO\" : \"STEP\");\n  textAt(0, 56, line);\n}\n\nvoid drawArchive() {\n  frame(\"RESULT\");\n  textAt(0, 16, \"04 NOV 26 | M2-3\");\n  textAt(0, 29, \"135\", 2);\n  textAt(43, 31, \"VALIDATED\");\n  textAt(43, 42, \"CADU FRAMES\");\n  textAt(0, 56, \"PARTIAL IMAGE\");\n}\n\nvoid drawDropout() {\n  frame(\"TEST\");\n  textAt(0, 16, \"SYNTHETIC LINK TEST\");\n  textAt(0, 31, dropout ? \"DATA STALE\" : \"FRAME LOCK\", 2);\n  textAt(0, 56, dropout ? \"STEP: RESTORE DATA\" : \"STEP: DROP DATA\");\n}\n\nvoid drawLive(uint32_t now) {\n  frame(\"LIVE\");\n  uint32_t elapsed = now - telemetry.arrival;\n  if (!telemetry.received || elapsed >= SERIAL_TIMEOUT ||\n      telemetry.stationAge + elapsed >= STATION_TIMEOUT) {\n    textAt(0, 17, \"STATION UNAVAILABLE\");\n    textAt(0, 33, \"-- dB   -- frames\");\n    textAt(0, 56, \"WAITING FOR USB DATA\");\n    return;\n  }\n\n  bool freshRf = telemetry.rfAge + elapsed < RF_TIMEOUT;\n  const char *status = \"RECEIVER IDLE\";\n  if (telemetry.active) {\n    if (telemetry.growing) status = \"FRAMES SAVING\";\n    else if (!freshRf || telemetry.locked < 0) status = \"RF UNAVAILABLE\";\n    else status = telemetry.locked ? \"FRAME LOCK\" : \"SEARCHING\";\n  }\n  textAt(0, 16, status);\n  char line[24];\n  if (telemetry.active && freshRf && telemetry.snr != NO_SNR) {\n    snprintf(line, sizeof line, \"SNR %.2f dB\", telemetry.snr / 1000.0);\n  } else {\n    snprintf(line, sizeof line, \"SNR --\");\n  }\n  textAt(0, 29, line);\n  if (telemetry.active) {\n    snprintf(line, sizeof line, \"%lu CADU RECORDS\", telemetry.frames);\n    textAt(0, 41, line);\n  }\n  snprintf(line, sizeof line, \"STATION AGE %lus\", (telemetry.stationAge + elapsed) / 1000);\n  textAt(0, 56, line);\n}\n\nvoid draw(uint32_t now) {\n  lastDraw = now;\n  if (!displayReady) return;\n  switch (view) {\n    case View::Replay: drawReplay(); break;\n    case View::Archive: drawArchive(); break;\n    case View::Dropout: drawDropout(); break;\n    case View::Live: drawLive(now); break;\n  }\n  oled.display();\n}\n\nvoid report() {\n  switch (view) {\n    case View::Replay: {\n      const Sample &sample = replay[sampleIndex];\n      Serial.printf(\"REPLAY,%u,%.6f,%s\\n\", unsigned(sample.seconds),\n                    static_cast<double>(sample.snr), lockLabel(sample.lock));\n      break;\n    }\n    case View::Archive: Serial.printf(\"RESULT,%d,PARTIAL IMAGE\\n\", ARCHIVE_FRAMES); break;\n    case View::Dropout: Serial.printf(\"TEST,%s\\n\", dropout ? \"DATA STALE\" : \"FRAME LOCK\"); break;\n    case View::Live: Serial.println(\"LIVE,USB TELEMETRY\"); break;\n  }\n}\n\nvoid changeView(View next, uint32_t now) {\n  view = next;\n  if (view == View::Replay) {\n    sampleIndex = 0;\n    autoReplay = true;\n    lastStep = now;\n  }\n  if (view == View::Dropout) dropout = false;\n  report();\n  draw(now);\n}\n\nvoid step(uint32_t now, bool manual) {\n  if (view == View::Dropout) {\n    dropout = !dropout;\n  } else if (view == View::Replay) {\n    autoReplay = !manual;\n    if (++sampleIndex == SAMPLE_COUNT) {\n      changeView(View::Archive, now);\n      return;\n    }\n    lastStep = now;\n  } else if (view == View::Archive && manual) {\n    changeView(View::Replay, now);\n    return;\n  } else {\n    return;\n  }\n  report();\n  draw(now);\n}\n\nvoid readLine(uint32_t now) {\n  if (strcmp(input, \"n\") == 0) step(now, true);\n  else if (strcmp(input, \"m\") == 0) changeView(View((int(view) + 1) % 4), now);\n  else if (strcmp(input, \"r\") == 0) changeView(View::Replay, now);\n  else if (strcmp(input, \"l\") == 0) changeView(View::Live, now);\n  else {\n    int active, locked, growing, end = -1;\n    long snr;\n    unsigned long frames, rfAge, stationAge;\n    if (sscanf(input, \"T,%d,%ld,%d,%d,%lu,%lu,%lu%n\", &active, &snr, &locked,\n               &growing, &frames, &rfAge, &stationAge, &end) != 7 ||\n        end != int(inputLength) || active < 0 || active > 1 || locked < -1 ||\n        locked > 1 || growing < 0 || growing > 1 || rfAge > 3600000UL ||\n        stationAge > 3600000UL || (snr != NO_SNR && (snr < -100000 || snr > 100000))) return;\n    bool firstTelemetry = !telemetry.received;\n    telemetry = {true, now, bool(active), snr, locked, bool(growing), frames, rfAge, stationAge};\n    if (firstTelemetry) changeView(View::Live, now);\n  }\n}\n\nvoid serviceSerial(uint32_t now) {\n  for (int i = 0; i < 120 && Serial.available(); ++i) {\n    char byte = char(Serial.read());\n    if (byte == '\\r') continue;\n    if (byte == '\\n') {\n      if (!oversizedLine && inputLength) {\n        input[inputLength] = '\\0';\n        readLine(now);\n      }\n      inputLength = 0;\n      oversizedLine = false;\n    } else if (inputLength < sizeof(input) - 1) {\n      input[inputLength++] = byte;\n    } else {\n      oversizedLine = true;\n    }\n  }\n}\n\nvoid setup() {\n  Serial.begin(115200);\n  pinMode(STEP_PIN, INPUT_PULLUP);\n  pinMode(MODE_PIN, INPUT_PULLUP);\n  Wire.begin(SDA_PIN, SCL_PIN);\n  displayReady = oled.begin(SSD1306_SWITCHCAPVCC, 0x3C, true, false);\n  oled.setTextWrap(false);\n  if (!displayReady) Serial.println(\"OLED initialization failed\");\n  changeView(View::Replay, millis());\n}\n\nvoid loop() {\n  uint32_t now = millis();\n  serviceSerial(now);\n  if (modeButton.pressed(now)) changeView(View((int(view) + 1) % 4), now);\n  if (stepButton.pressed(now)) step(now, true);\n  if (view == View::Replay && autoReplay && now - lastStep >= REPLAY_INTERVAL) step(now, false);\n  if (view == View::Live && now - lastDraw >= 500) draw(now);\n  delay(4);\n}\n"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "oled",
+      "metadataId": "ssd1306-i2c-4pin",
+      "x": 480,
+      "y": 50,
+      "properties": {}
+    },
+    {
+      "id": "step",
+      "metadataId": "pushbutton",
+      "x": 145,
+      "y": 257,
+      "properties": {
+        "label": "STEP",
+        "key": "n",
+        "color": "blue"
+      }
+    },
+    {
+      "id": "mode",
+      "metadataId": "pushbutton",
+      "x": 145,
+      "y": 388,
+      "properties": {
+        "label": "MODE",
+        "key": "m",
+        "color": "green"
+      }
+    }
+  ],
+  "wires": [
+    {
+      "waypoints": [
+        {
+          "x": 553.5,
+          "y": 48
+        },
+        {
+          "x": 425,
+          "y": 48
+        },
+        {
+          "x": 425,
+          "y": 352
+        }
+      ],
+      "id": "oled-vcc",
+      "start": {
+        "componentId": "oled",
+        "pinName": "VCC",
+        "x": 553.5,
+        "y": 67
+      },
+      "end": {
+        "componentId": "dfrobot-firebeetle2-esp32e",
+        "pinName": "3V3.1",
+        "x": 410,
+        "y": 352
+      },
+      "color": "#ff0000"
+    },
+    {
+      "waypoints": [
+        {
+          "x": 538.5,
+          "y": 40
+        },
+        {
+          "x": 433,
+          "y": 40
+        },
+        {
+          "x": 433,
+          "y": 364.7
+        }
+      ],
+      "id": "oled-gnd",
+      "start": {
+        "componentId": "oled",
+        "pinName": "GND",
+        "x": 538.5,
+        "y": 67
+      },
+      "end": {
+        "componentId": "dfrobot-firebeetle2-esp32e",
+        "pinName": "GND.1",
+        "x": 410,
+        "y": 364.7
+      },
+      "color": "#888e9b"
+    },
+    {
+      "waypoints": [
+        {
+          "x": 583.5,
+          "y": 32
+        },
+        {
+          "x": 441,
+          "y": 32
+        },
+        {
+          "x": 441,
+          "y": 390.1
+        }
+      ],
+      "id": "oled-sda",
+      "start": {
+        "componentId": "oled",
+        "pinName": "SDA",
+        "x": 583.5,
+        "y": 67
+      },
+      "end": {
+        "componentId": "dfrobot-firebeetle2-esp32e",
+        "pinName": "21.1",
+        "x": 410,
+        "y": 390.1
+      },
+      "color": "#33cc66"
+    },
+    {
+      "waypoints": [
+        {
+          "x": 568.5,
+          "y": 24
+        },
+        {
+          "x": 449,
+          "y": 24
+        },
+        {
+          "x": 449,
+          "y": 377.4
+        }
+      ],
+      "id": "oled-scl",
+      "start": {
+        "componentId": "oled",
+        "pinName": "SCL",
+        "x": 568.5,
+        "y": 67
+      },
+      "end": {
+        "componentId": "dfrobot-firebeetle2-esp32e",
+        "pinName": "22.1",
+        "x": 410,
+        "y": 377.4
+      },
+      "color": "#3399ff"
+    },
+    {
+      "id": "step-ground",
+      "start": {
+        "componentId": "step",
+        "pinName": "1.r",
+        "x": 210,
+        "y": 269
+      },
+      "end": {
+        "componentId": "dfrobot-firebeetle2-esp32e",
+        "pinName": "GND",
+        "x": 297,
+        "y": 326.6
+      },
+      "waypoints": [
+        {
+          "x": 260,
+          "y": 269
+        },
+        {
+          "x": 260,
+          "y": 326.6
+        }
+      ],
+      "color": "#888e9b"
+    },
+    {
+      "id": "step-signal",
+      "start": {
+        "componentId": "step",
+        "pinName": "2.r",
+        "x": 210,
+        "y": 292
+      },
+      "end": {
+        "componentId": "dfrobot-firebeetle2-esp32e",
+        "pinName": "18",
+        "x": 297,
+        "y": 352
+      },
+      "waypoints": [
+        {
+          "x": 245,
+          "y": 292
+        },
+        {
+          "x": 245,
+          "y": 352
+        }
+      ],
+      "color": "#36bfea"
+    },
+    {
+      "id": "mode-ground",
+      "start": {
+        "componentId": "mode",
+        "pinName": "1.r",
+        "x": 210,
+        "y": 400
+      },
+      "end": {
+        "componentId": "dfrobot-firebeetle2-esp32e",
+        "pinName": "GND",
+        "x": 297,
+        "y": 326.6
+      },
+      "waypoints": [
+        {
+          "x": 272,
+          "y": 400
+        },
+        {
+          "x": 272,
+          "y": 326.6
+        }
+      ],
+      "color": "#888e9b"
+    },
+    {
+      "id": "mode-signal",
+      "start": {
+        "componentId": "mode",
+        "pinName": "2.r",
+        "x": 210,
+        "y": 423
+      },
+      "end": {
+        "componentId": "dfrobot-firebeetle2-esp32e",
+        "pinName": "19",
+        "x": 297,
+        "y": 377.4
+      },
+      "waypoints": [
+        {
+          "x": 254,
+          "y": 423
+        },
+        {
+          "x": 254,
+          "y": 377.4
+        }
+      ],
+      "color": "#65cb96"
+    }
+  ],
+  "activeBoardId": "dfrobot-firebeetle2-esp32e"
+}
